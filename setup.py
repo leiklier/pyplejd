@@ -1,6 +1,6 @@
 from setuptools import find_packages, setup
 
-MIN_PY_VERSION = "3.10"
+MIN_PY_VERSION = "3.11"
 PACKAGES = find_packages()
 VERSION = "0.22.0+fork.1"
 
