@@ -1,10 +1,14 @@
 /*
 /*/
+!.gitignore
 !gitignore
 !README.md
 !LICENSE
 !setup.py
 !setup.cfg
 !pyplejd/
+!tests/
+!pytest.ini
+!.github/
 **/__pycache__/
 !compiling.md
