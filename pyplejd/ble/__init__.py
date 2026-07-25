@@ -10,6 +10,7 @@ from bleak import BleakClient, BleakError
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import establish_connection, BleakClientWithServiceCache
 
+from ..errors import PlejdWriteError
 from .crypto import auth_response, encrypt_decrypt
 from . import ble_characteristics as gatt
 from . import payload_encode
@@ -204,7 +205,11 @@ class PlejdMesh:
         )
 
     async def poll_buttons(self):
-        await self.write(LastData(command=LastData.CMD_EVENT_PREPARE).hex)
+        # Best-effort maintenance traffic - don't propagate write failures.
+        try:
+            await self.write(LastData(command=LastData.CMD_EVENT_PREPARE).hex)
+        except PlejdWriteError as e:
+            _LOGGER.debug("poll_buttons write failed: %s", e)
 
     async def ping(self):
         async with self._ble_lock:
@@ -222,7 +227,11 @@ class PlejdMesh:
             return
 
         payloads = payload_encode.request_time(self, address)
-        await self.write(payloads)
+        try:
+            await self.write(payloads)
+        except PlejdWriteError as e:
+            _LOGGER.debug("poll_time write failed: %s", e)
+            return
 
         retval = await self._client.read_gatt_char(gatt.PLEJD_LASTDATA)
         data = encrypt_decrypt(self._crypto_key, self._gateway_node.BLEaddress, retval)
@@ -237,13 +246,48 @@ class PlejdMesh:
 
     async def broadcast_time(self):
         payloads = payload_encode.set_time(self)
-        await self.write(payloads)
+        try:
+            await self.write(payloads)
+        except PlejdWriteError as e:
+            _LOGGER.debug("broadcast_time write failed: %s", e)
 
     async def write(self, *payloads: list[str]):
-        if not self.connected:
-            return
+        """Write one or more hex command payloads to the mesh.
 
-        pl = [
+        Raises PlejdWriteError if the command could not be delivered, even
+        after a single quick reconnect-and-retry. Callers that treat writes
+        as best-effort maintenance traffic should catch PlejdWriteError.
+        """
+        _LOGGER.debug(f"Write: {payloads}")
+        await self._write(payloads)
+
+    async def _write(self, payloads):
+        # Raw hex payloads are kept unencrypted until the moment of writing so
+        # that a retry after reconnecting re-encrypts against the (possibly
+        # new) gateway address.
+        try:
+            await self._write_once(payloads)
+            return True
+        except (PlejdWriteError, BleakError, asyncio.TimeoutError) as e:
+            _LOGGER.warning(
+                "Writing to plejd mesh failed (%s); reconnecting and retrying once",
+                str(e),
+            )
+
+        try:
+            await self.connect()
+            await self._write_once(payloads)
+            return True
+        except (PlejdWriteError, BleakError, asyncio.TimeoutError) as e:
+            raise PlejdWriteError(
+                f"Failed to write to plejd mesh after retry: {e}"
+            ) from e
+
+    async def _write_once(self, payloads):
+        if not self.connected:
+            raise PlejdWriteError("Not connected to plejd mesh")
+
+        encrypted = [
             encrypt_decrypt(
                 self._crypto_key,
                 self._gateway_node.BLEaddress,
@@ -251,24 +295,12 @@ class PlejdMesh:
             )
             for payload in payloads
         ]
-        _LOGGER.debug(f"Write: {payloads}")
-        await self._write(pl)
-
-    async def _write(self, payloads):
-        if not self.connected:
-            return
-
-        try:
-            async with self._ble_lock:
-                for payload in payloads:
-                    _LOGGER.debug("Writing to plejd mesh: %s", payload.hex())
-                    await self._client.write_gatt_char(
-                        gatt.PLEJD_DATA, payload, response=True
-                    )
-        except (BleakError, asyncio.TimeoutError) as e:
-            _LOGGER.warning("Writing to plejd mesh failed: %s", str(e))
-            return False
-        return True
+        async with self._ble_lock:
+            for payload in encrypted:
+                _LOGGER.debug("Writing to plejd mesh: %s", payload.hex())
+                await self._client.write_gatt_char(
+                    gatt.PLEJD_DATA, payload, response=True
+                )
 
     async def _ping(self, client):
         if client is None:
