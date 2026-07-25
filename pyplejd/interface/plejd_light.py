@@ -26,10 +26,12 @@ def ramp_steps(start, target, transition, interval=RAMP_INTERVAL):
     prev = start
     for i in range(1, n + 1):
         level = round(start + (target - start) * i / n)
-        if level != prev or i == n:
+        if level != prev:
             steps.append(level)
             prev = level
-    if steps[-1] != target:
+    # Always finish exactly on target (also covers start == target, where the
+    # loop produces no movement).
+    if not steps or steps[-1] != target:
         steps.append(target)
     return steps
 
