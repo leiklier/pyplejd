@@ -72,12 +72,18 @@ def normalize_address(addr: str) -> str:
 
 
 class PlejdMesh:
-    def __init__(self, manager):
+    def __init__(self, manager, connect_workaround: bool = False):
         self.manager = manager
         self._mesh_devices: dict[str, MeshDevice] = {}
         self._gateway_node: MeshDevice | None = None
         self._crypto_key: bytearray = None
         self._client: BleakClient = None
+
+        # When True, always perform the connect->disconnect->sleep(5)->connect
+        # "BT proxy workaround" up front. When False (default) we try a direct
+        # connect+authenticate first and only fall back to the workaround if
+        # that first authentication attempt fails. See connect().
+        self._connect_workaround = connect_workaround
 
         self._ble_lock = asyncio.Lock()
 
@@ -155,23 +161,36 @@ class PlejdMesh:
                     node.bleDevice.name,
                     max_attempts=2,
                 )
+                client.set_disconnected_callback(_disconnect)
 
-                # Workaround for problem in plejd firmware 2026-05-20
-                # Disconnect and connect again
-                _CONNECTION_LOG.debug(
-                    "BT Proxy workaround - Disconnecting for 5 seconds."
-                )
-                await client.disconnect()
-                await asyncio.sleep(5)
-                _CONNECTION_LOG.debug("BT Proxy workaround - Reconnecting")
-                client = await establish_connection(
-                    BleakClientWithServiceCache,
-                    node.bleDevice,
-                    node.bleDevice.name,
-                    _disconnect,
-                )
+                authenticated = False
+                if not self._connect_workaround:
+                    # Fast path: try to authenticate on the first connection.
+                    authenticated = await self._authenticate(client)
+                    if not authenticated:
+                        _CONNECTION_LOG.debug(
+                            "Direct authentication failed; "
+                            "falling back to BT Proxy workaround"
+                        )
 
-                if not await self._authenticate(client):
+                if not authenticated:
+                    # Workaround for problem in plejd firmware 2026-05-20:
+                    # disconnect, wait, and connect again before authenticating.
+                    _CONNECTION_LOG.debug(
+                        "BT Proxy workaround - Disconnecting for 5 seconds."
+                    )
+                    await client.disconnect()
+                    await asyncio.sleep(5)
+                    _CONNECTION_LOG.debug("BT Proxy workaround - Reconnecting")
+                    client = await establish_connection(
+                        BleakClientWithServiceCache,
+                        node.bleDevice,
+                        node.bleDevice.name,
+                        _disconnect,
+                    )
+                    authenticated = await self._authenticate(client)
+
+                if not authenticated:
                     await client.disconnect()
                     continue
                 self._gateway_node = node

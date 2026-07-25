@@ -36,14 +36,20 @@ verify_credentials = PlejdCloudSite.verify_credentials
 
 
 class PlejdManager:
-    def __init__(self, username: str, password: str, siteId: str):
+    def __init__(
+        self,
+        username: str,
+        password: str,
+        siteId: str,
+        connect_workaround: bool = False,
+    ):
         self.credentials = {
             "username": username,
             "password": password,
             "siteId": siteId,
         }
 
-        self.mesh = PlejdMesh(self)
+        self.mesh = PlejdMesh(self, connect_workaround=connect_workaround)
         self.devices: list[dt.PlejdDevice | dt.PlejdScene] = []
         self.hardware: dict[str, dt.PlejdHardware] = {}
         self._blacklist = set()  # TODO: MAKE WORK
