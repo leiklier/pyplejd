@@ -231,6 +231,26 @@ class PlejdCloudSite:
                 }
 
     @property
+    def groups(self) -> Generator[dict, None, None]:
+        """EXPERIMENTAL: room/group mesh addresses.
+
+        Each Plejd room has its own mesh address (roomAddress) that a single
+        group command can be sent to in order to actuate every output in the
+        room at once. Yields {roomId, title, address}.
+        """
+        details = self.details
+        if not details:
+            raise RuntimeError("No site details have been fetched")
+
+        for roomId, address in details.roomAddress.items():
+            room = details.find_room(roomId)
+            yield {
+                "roomId": roomId,
+                "title": room.title if room else roomId,
+                "address": address,
+            }
+
+    @property
     def scenes(self) -> Generator[dict, None, None]:
         if not self.details:
             raise RuntimeError("No site details have been fetched")

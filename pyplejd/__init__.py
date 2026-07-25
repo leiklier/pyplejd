@@ -173,6 +173,41 @@ class PlejdManager:
                     await self.mesh.broadcast_time()
                     return
 
+    @property
+    def groups(self) -> list[dict]:
+        """EXPERIMENTAL: list of {roomId, title, address} room/group targets."""
+        return list(self.cloud.groups)
+
+    async def dim_group(self, address: int, dim: int | None = None):
+        """EXPERIMENTAL: actuate a whole room/group with a single mesh write.
+
+        `address` is a room/group mesh address (see `groups`). With dim=None
+        the group is switched on; dim<=0 switches it off; otherwise the group
+        is set to the given brightness (0-255). The command format is the same
+        group output command used for individual outputs, addressed to the
+        group instead. This is untested against live hardware.
+        """
+        if dim is None:
+            cmd = LastData(
+                address=address,
+                command=LastData.CMD_GROUP_OUTPUT_STATE,
+                payload=[0x1],
+            )
+        elif dim <= 0:
+            cmd = LastData(
+                address=address,
+                command=LastData.CMD_GROUP_OUTPUT_STATE,
+                payload=[0x0],
+            )
+        else:
+            dim = int(dim)
+            cmd = LastData(
+                address=address,
+                command=LastData.CMD_GROUP_OUTPUT_STATE_AND_LEVEL,
+                payload=[0x1, dim, dim],
+            )
+        await self.mesh.write(cmd.hex)
+
     async def disconnect(self):
         await self.mesh.disconnect()
 
