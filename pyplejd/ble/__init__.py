@@ -61,7 +61,10 @@ class PlejdMesh:
 
     @property
     def connected(self):
-        return self._client is not None
+        # A stored client handle is not enough - the underlying link may have
+        # dropped without the disconnect callback firing (see hass_plejd #162,
+        # #125, #147). Require the client to actually report a live connection.
+        return self._client is not None and self._client.is_connected
 
     def expect_device(self, node: MeshDevice = None):
         self._mesh_devices[node.BLEaddress] = node
@@ -77,7 +80,10 @@ class PlejdMesh:
         self._crypto_key = key
 
     async def disconnect(self):
-        if not self.connected:
+        # Use the raw handle rather than `self.connected` so that a stale
+        # client (handle set but link already dropped) is still torn down and
+        # cleared, instead of being leaked.
+        if self._client is None:
             return False
 
         try:
