@@ -31,14 +31,35 @@ class MeshDevice:
     bleDevice: BLEDevice = None
     is_gateway: bool = False
 
-    def see(self, rssi, bleDevice: BLEDevice) -> bool:
-        # Returns true if first seen
-        if first_seen := (self.rssi is None):
-            self.bleDevice = bleDevice
-            self.rssi = rssi
+    # RSSI is decayed toward this floor between sightings so that a gateway
+    # candidate that has gone quiet loses its ranking instead of holding a
+    # historical-max value forever.
+    RSSI_FLOOR = -100
+    RSSI_HALFLIFE_S = 300.0  # 5 minutes
 
-        self.last_seen = datetime.now()
-        self.rssi = max(self.rssi, rssi)
+    def current_rssi(self, now: datetime = None) -> float | None:
+        """RSSI as of `now`, decayed exponentially toward RSSI_FLOOR."""
+        if self.rssi is None or self.last_seen is None:
+            return self.rssi
+        now = now or datetime.now()
+        elapsed = max(0.0, (now - self.last_seen).total_seconds())
+        factor = 0.5 ** (elapsed / self.RSSI_HALFLIFE_S)
+        return self.RSSI_FLOOR + (self.rssi - self.RSSI_FLOOR) * factor
+
+    def see(self, rssi, bleDevice: BLEDevice, now: datetime = None) -> bool:
+        # Returns true if first seen
+        now = now or datetime.now()
+        first_seen = self.rssi is None
+
+        # Always refresh the BLEDevice handle - the connectable proxy, MAC
+        # details or advertisement backing it may have changed since we last
+        # saw this node. Keeping the first-ever handle led to connecting
+        # through a proxy that is no longer the best (or is gone).
+        self.bleDevice = bleDevice
+
+        decayed = self.current_rssi(now)
+        self.rssi = rssi if decayed is None else max(decayed, rssi)
+        self.last_seen = now
 
         return first_seen
 
@@ -111,12 +132,16 @@ class PlejdMesh:
                 self._gateway_node = None
             self.manager.connect_callback(False)
 
-        # Try to connect to nodes in order of decreasing RSSI
+        # Try to connect to nodes in order of decreasing (time-decayed) RSSI
+        # so a node that has recently gone quiet is deprioritised.
+        now = datetime.now()
         filtered_nodes = filter(
-            lambda n: n.connectable and n.rssi is not None,
+            lambda n: n.connectable and n.current_rssi(now) is not None,
             self._mesh_devices.values(),
         )
-        sorted_nodes = sorted(filtered_nodes, key=lambda n: n.rssi, reverse=True)
+        sorted_nodes = sorted(
+            filtered_nodes, key=lambda n: n.current_rssi(now), reverse=True
+        )
 
         if not sorted_nodes:
             return False
