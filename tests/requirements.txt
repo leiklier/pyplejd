@@ -1,0 +1,7 @@
+pytest
+pytest-asyncio
+aiohttp
+bleak
+bleak_retry_connector
+pydantic
+cryptography
