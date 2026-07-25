@@ -37,18 +37,24 @@ class MeshDevice:
     RSSI_FLOOR = -100
     RSSI_HALFLIFE_S = 300.0  # 5 minutes
 
-    def current_rssi(self, now: datetime = None) -> float | None:
-        """RSSI as of `now`, decayed exponentially toward RSSI_FLOOR."""
-        if self.rssi is None or self.last_seen is None:
+    # Monotonic timestamp (seconds) of the last sighting, used solely for RSSI
+    # decay math. Kept separate from `last_seen` (a wall-clock datetime that is
+    # surfaced to users via the last-seen sensor) so that an NTP step does not
+    # over- or under-decay the stored RSSI.
+    _rssi_ts: float = None
+
+    def current_rssi(self, now: float = None) -> float | None:
+        """RSSI as of monotonic time `now`, decayed toward RSSI_FLOOR."""
+        if self.rssi is None or self._rssi_ts is None:
             return self.rssi
-        now = now or datetime.now()
-        elapsed = max(0.0, (now - self.last_seen).total_seconds())
+        now = time.monotonic() if now is None else now
+        elapsed = max(0.0, now - self._rssi_ts)
         factor = 0.5 ** (elapsed / self.RSSI_HALFLIFE_S)
         return self.RSSI_FLOOR + (self.rssi - self.RSSI_FLOOR) * factor
 
-    def see(self, rssi, bleDevice: BLEDevice, now: datetime = None) -> bool:
+    def see(self, rssi, bleDevice: BLEDevice, now: float = None) -> bool:
         # Returns true if first seen
-        now = now or datetime.now()
+        now = time.monotonic() if now is None else now
         first_seen = self.rssi is None
 
         # Always refresh the BLEDevice handle - the connectable proxy, MAC
@@ -59,11 +65,12 @@ class MeshDevice:
 
         decayed = self.current_rssi(now)
         self.rssi = rssi if decayed is None else max(decayed, rssi)
-        self.last_seen = now
+        self._rssi_ts = now
+        self.last_seen = datetime.now()
 
         return first_seen
 
-    def update():
+    def update(self):
         pass
 
 
@@ -86,6 +93,10 @@ class PlejdMesh:
         self._connect_workaround = connect_workaround
 
         self._ble_lock = asyncio.Lock()
+        # Serialises connect attempts so that a burst of failed writes (each
+        # trying to reconnect) results in a single establish_connection storm,
+        # not N concurrent ones.
+        self._connect_lock = asyncio.Lock()
 
     @property
     def connected(self):
@@ -125,8 +136,16 @@ class PlejdMesh:
         self.manager.connect_callback(False)
 
     async def connect(self):
+        # Single-flight: if a connect is already in progress, wait for it and
+        # reuse its result instead of launching a competing establish_connection.
         if self.connected:
             return True
+        async with self._connect_lock:
+            if self.connected:
+                return True
+            return await self._connect()
+
+    async def _connect(self):
         _CONNECTION_LOG.debug("Trying to connect to BLE mesh")
 
         def _disconnect(client: BleakClient):
@@ -140,7 +159,7 @@ class PlejdMesh:
 
         # Try to connect to nodes in order of decreasing (time-decayed) RSSI
         # so a node that has recently gone quiet is deprioritised.
-        now = datetime.now()
+        now = time.monotonic()
         filtered_nodes = filter(
             lambda n: n.connectable and n.current_rssi(now) is not None,
             self._mesh_devices.values(),
@@ -155,13 +174,16 @@ class PlejdMesh:
         for node in sorted_nodes:
             try:
                 _CONNECTION_LOG.debug("Attempting to connect to %s", node)
+                # Pass the disconnect callback to establish_connection; bleak
+                # 3.x has no BleakClient.set_disconnected_callback (removed in
+                # ~0.19), so it must be supplied at connection time.
                 client = await establish_connection(
                     BleakClientWithServiceCache,
                     node.bleDevice,
                     node.bleDevice.name,
+                    _disconnect,
                     max_attempts=2,
                 )
-                client.set_disconnected_callback(_disconnect)
 
                 authenticated = False
                 if not self._connect_workaround:
