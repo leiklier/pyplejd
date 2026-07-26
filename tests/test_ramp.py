@@ -1,53 +1,45 @@
-"""Tests for software-transition ramp generation, cancellation and error
-containment (patch 5 + review round 1 C2/C3)."""
+"""Tests for the deadline-paced software transition, cancellation and error
+containment (patch 5 + review round 1 C2/C3 + fork.3 deadline pacing)."""
 
 import logging
 
 import pytest
 
 from pyplejd.errors import PlejdWriteError
-from pyplejd.interface.plejd_light import ramp_steps, PlejdLight, RAMP_INTERVAL
+from pyplejd.interface.plejd_light import ramp_level, PlejdLight, RAMP_INTERVAL
 
 
-def test_ramp_finishes_exactly_on_target():
-    steps = ramp_steps(0, 255, transition=1.0)
-    assert steps[-1] == 255
+def test_ramp_level_endpoints():
+    assert ramp_level(0, 255, 1.0, 0.0) == 0
+    assert ramp_level(0, 255, 1.0, 1.0) == 255
+    assert ramp_level(0, 255, 1.0, 5.0) == 255  # past the deadline -> target
 
 
-def test_ramp_is_monotonic_up():
-    steps = ramp_steps(10, 200, transition=2.0)
-    assert steps == sorted(steps)
-    assert steps[-1] == 200
+def test_ramp_level_is_monotonic_up():
+    levels = [ramp_level(10, 200, 2.0, t / 10) for t in range(0, 21)]
+    assert levels == sorted(levels)
+    assert levels[-1] == 200
 
 
-def test_ramp_is_monotonic_down():
-    steps = ramp_steps(200, 10, transition=2.0)
-    assert steps == sorted(steps, reverse=True)
-    assert steps[-1] == 10
+def test_ramp_level_is_monotonic_down():
+    levels = [ramp_level(200, 10, 2.0, t / 10) for t in range(0, 21)]
+    assert levels == sorted(levels, reverse=True)
+    assert levels[-1] == 10
 
 
-def test_ramp_step_count_matches_duration():
-    # ~150 ms per step -> a 1.5 s transition is about 10 steps.
-    steps = ramp_steps(0, 100, transition=1.5)
-    expected = round(1.5 / RAMP_INTERVAL)
-    assert 1 <= len(steps) <= expected + 1
-    assert steps[-1] == 100
+def test_ramp_level_skips_when_behind():
+    # A slow writer sampling sparsely still lands on schedule: whatever the
+    # elapsed time, the level is where the fade SHOULD be.
+    assert ramp_level(0, 100, 10.0, 5.0) == 50
+    assert ramp_level(0, 100, 10.0, 9.7) == 97
 
 
-def test_ramp_no_redundant_duplicates():
-    steps = ramp_steps(50, 55, transition=5.0)
-    assert all(a != b for a, b in zip(steps, steps[1:]))
-    assert steps[-1] == 55
+def test_ramp_level_equal_start_target():
+    assert ramp_level(100, 100, 1.0, 0.5) == 100
 
 
-def test_ramp_equal_start_target_still_writes_target():
-    steps = ramp_steps(100, 100, transition=1.0)
-    assert steps == [100]
-
-
-def test_ramp_tiny_transition_is_single_step():
-    steps = ramp_steps(0, 128, transition=0.01)
-    assert steps == [128]
+def test_ramp_level_zero_duration_is_target():
+    assert ramp_level(0, 128, 0.0, 0.0) == 128
 
 
 class _FakeMesh:
@@ -147,3 +139,30 @@ async def test_turn_off_without_transition_is_immediate():
     await light.turn_off()
     assert light._ramp_task is None
     assert light._mesh.writes == ["010110009700"]
+
+
+@pytest.mark.asyncio
+async def test_slow_writes_do_not_stretch_the_fade():
+    """fork.3 regression: with ~100 ms per write through a BLE proxy, the old
+    fixed-step ramp stretched a fade to ~1.8x its duration. Deadline pacing
+    must land on target at ~duration and emit fewer writes instead."""
+    import asyncio, time
+
+    class SlowMesh(_FakeMesh):
+        async def write(self, *payloads):
+            await asyncio.sleep(0.1)  # simulated proxy write latency
+            await super().write(*payloads)
+
+    light = _make_light(dim=0)
+    light._mesh = SlowMesh()
+    t0 = time.monotonic()
+    await light.turn_on(200, None, transition=1.0)
+    await light._ramp_task
+    took = time.monotonic() - t0
+    # Lands close to the requested duration, not stretched ~1.8x.
+    assert took < 1.5, f"fade took {took:.2f}s for a 1.0s transition"
+    # The last dim write is exactly the target.
+    dim_writes = [w for w in light._mesh.writes]
+    assert dim_writes[-1].endswith("c8c8")  # 200 = 0xc8 duplicated
+    # Far fewer writes than the naive 1.0/0.15 = 7 steps + latency stacking:
+    assert len(dim_writes) <= 8

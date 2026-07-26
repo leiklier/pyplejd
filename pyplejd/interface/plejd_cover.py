@@ -25,7 +25,7 @@ class PlejdCover(PlejdOutput):
         target = target / 0x7F * 100
 
         rec_log(
-            f"{moving=} {direction}, {position=:.1f}% {target=:.1f}% extra={"".join(f"{b:02x}" for b in payload[2:])}",
+            f"{moving=} {direction}, {position=:.1f}% {target=:.1f}% extra={''.join(f'{b:02x}' for b in payload[2:])}",
             self.address,
         )
         return {
