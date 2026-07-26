@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import time
 
 from .plejd_device import PlejdOutput, PlejdTraits, PlejdDeviceType
 from ..ble import LastData, MiniPkg, LightLevel
@@ -14,31 +15,21 @@ _LOGGER = logging.getLogger(__name__)
 RAMP_INTERVAL = 0.15
 
 
-def ramp_steps(start, target, transition, interval=RAMP_INTERVAL):
-    """Generate the sequence of dim levels for a software transition.
+def ramp_level(start, target, duration, elapsed):
+    """The dim level a linear fade should be at after ``elapsed`` seconds.
 
-    Pure function: returns the intermediate brightness levels (0-255) to write,
-    stepping linearly from `start` to `target` over `transition` seconds at
-    roughly `interval`-second spacing. The returned list always finishes
-    exactly on `target` and never contains a redundant leading duplicate of the
-    starting level. Consecutive duplicate levels are collapsed so a slow ramp
-    over a small range does not emit dozens of identical writes.
+    Pure function used by the deadline-paced ramp: the level derives from
+    wall-clock progress toward ``duration``, not from a precomputed step
+    list, so slow writes (e.g. a BLE proxy adding ~100 ms per write) skip
+    intermediate levels instead of stretching the fade — the ramp always
+    lands on ``target`` at ~``duration`` seconds.
     """
     start = int(start)
     target = int(target)
-    n = max(1, round(transition / interval))
-    steps = []
-    prev = start
-    for i in range(1, n + 1):
-        level = round(start + (target - start) * i / n)
-        if level != prev:
-            steps.append(level)
-            prev = level
-    # Always finish exactly on target (also covers start == target, where the
-    # loop produces no movement).
-    if not steps or steps[-1] != target:
-        steps.append(target)
-    return steps
+    if duration <= 0 or elapsed >= duration:
+        return target
+    frac = max(0.0, elapsed / duration)
+    return round(start + (target - start) * frac)
 
 
 class PlejdLight(PlejdOutput):
@@ -155,17 +146,30 @@ class PlejdLight(PlejdOutput):
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-    async def _run_ramp(self, commands: list[LastData]):
-        """Write the remaining ramp steps, one every RAMP_INTERVAL seconds.
+    async def _run_ramp(self, start, target, duration, t0, final_off=False):
+        """Deadline-paced fade: write the level the fade should be at *now*.
 
+        Each tick sleeps RAMP_INTERVAL, derives the level from elapsed time
+        (ramp_level), and writes only when it changed — slow writes skip
+        levels rather than stretching the fade, so the ramp lands on
+        ``target`` at ~``duration`` seconds regardless of per-write latency.
         Never lets an exception escape the task: a write failure mid-fade is
         logged once (with device context) and stops the ramp, and cancellation
         propagates so the awaiting canceller can settle.
         """
+        last = None
         try:
-            for cmd in commands:
+            while True:
                 await asyncio.sleep(RAMP_INTERVAL)
-                await self._mesh.write(cmd.hex)
+                elapsed = time.monotonic() - t0
+                level = ramp_level(start, target, duration, elapsed)
+                if level != last:
+                    await self._mesh.write(self._dim_command(level).hex)
+                    last = level
+                if elapsed >= duration:
+                    break
+            if final_off:
+                await self._mesh.write(self._off_command().hex)
         except asyncio.CancelledError:
             raise
         except PlejdWriteError as err:
@@ -183,16 +187,22 @@ class PlejdLight(PlejdOutput):
         # Software transition: only meaningful when ramping brightness to a
         # known target. Fall through to the immediate path otherwise.
         if transition and dim is not None:
-            levels = ramp_steps(self._current_level(), int(dim), float(transition))
+            start = self._current_level()
+            target = int(dim)
+            duration = float(transition)
+            t0 = time.monotonic()
             # The colour temperature and the first brightness step are written
             # synchronously so an immediate failure raises to the caller (and
             # is surfaced by Home Assistant); remaining steps run in the task.
             if colortemp is not None:
                 await self._mesh.write(self._colortemp_command(colortemp).hex)
-            await self._mesh.write(self._dim_command(levels[0]).hex)
-            remaining = [self._dim_command(level) for level in levels[1:]]
-            if remaining:
-                self._ramp_task = asyncio.ensure_future(self._run_ramp(remaining))
+            first = ramp_level(start, target, duration, RAMP_INTERVAL)
+            if first == start and target != start:
+                first += 1 if target > start else -1
+            await self._mesh.write(self._dim_command(first).hex)
+            self._ramp_task = asyncio.ensure_future(
+                self._run_ramp(start, target, duration, t0)
+            )
             return
 
         commands: list[LastData] = []
@@ -214,11 +224,16 @@ class PlejdLight(PlejdOutput):
         # Fade to off when a transition is requested and the light is currently
         # on, then send an explicit off command as the final step.
         if transition and self._current_level() > 0:
-            levels = ramp_steps(self._current_level(), 0, float(transition))
-            await self._mesh.write(self._dim_command(levels[0]).hex)
-            remaining = [self._dim_command(level) for level in levels[1:]]
-            remaining.append(self._off_command())
-            self._ramp_task = asyncio.ensure_future(self._run_ramp(remaining))
+            start = self._current_level()
+            duration = float(transition)
+            t0 = time.monotonic()
+            first = ramp_level(start, 0, duration, RAMP_INTERVAL)
+            if first == start:
+                first -= 1
+            await self._mesh.write(self._dim_command(first).hex)
+            self._ramp_task = asyncio.ensure_future(
+                self._run_ramp(start, 0, duration, t0, final_off=True)
+            )
             return
 
         await self._mesh.write(self._off_command().hex)
