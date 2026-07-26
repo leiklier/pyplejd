@@ -83,7 +83,7 @@ class MiniPkg:
         return len(self.payload) + (2 if self.type > 0x0F else 1)
 
     def __repr__(self):
-        return f"{1 if self.flag else 0} {self.length} 0x{self.type:x}: {self.payload} - {"".join(f"{d:02x}" for d in self.data)}"
+        return f"{1 if self.flag else 0} {self.length} 0x{self.type:x}: {self.payload} - {''.join(f'{d:02x}' for d in self.data)}"
 
 
 class LastData:
