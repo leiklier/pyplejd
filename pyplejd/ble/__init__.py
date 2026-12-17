@@ -16,6 +16,7 @@ from . import ble_characteristics as gatt
 from . import payload_encode
 from .lastdata import LastData, MiniPkg
 from .lightlevel import parse_lightlevels, LightLevel
+from .link import Link, Priority, Timing
 from .ble_characteristics import PLEJD_SERVICE
 from .debug import rec_log
 
@@ -92,7 +93,13 @@ class PlejdMesh:
         # that first authentication attempt fails. See connect().
         self._connect_workaround = connect_workaround
 
-        self._ble_lock = asyncio.Lock()
+        self._link = Link()
+        # What a write costs, by how far it goes: a ping ends at the gateway, anything
+        # else is for the mesh. Pings about as slow as writes say the cost is in the
+        # Bluetooth connection, which a better one, or several at once, would cut; much
+        # faster ones say it is in the mesh, which every connection shares.
+        self._ping_timing = Timing()
+        self._write_timing = Timing()
         # Serialises connect attempts so that a burst of failed writes (each
         # trying to reconnect) results in a single establish_connection storm,
         # not N concurrent ones.
@@ -278,7 +285,7 @@ class PlejdMesh:
             _LOGGER.debug("poll_buttons write failed: %s", e)
 
     async def ping(self):
-        async with self._ble_lock:
+        async with self._link.turn():
             if not await self.connect():
                 return False
             if not await self._ping(self._client):
@@ -327,12 +334,30 @@ class PlejdMesh:
         _LOGGER.debug(f"Write: {payloads}")
         await self._write(payloads)
 
-    async def _write(self, payloads):
+    async def write_fade(self, step: Callable[[], str]):
+        """Write one step of a fade, once no command is waiting for the link.
+
+        `step` gives the payload, and is asked when the step goes out: one that has
+        waited writes where the fade should be by then, not where it was.
+
+        Raises PlejdWriteError as `write` does.
+        """
+        await self._write([step], Priority.FADE)
+
+    @property
+    def timings(self) -> dict:
+        """What the latest writes cost (see `_ping_timing`)."""
+        return {
+            "ping": self._ping_timing.summary(),
+            "write": self._write_timing.summary(),
+        }
+
+    async def _write(self, payloads, priority=Priority.COMMAND):
         # Raw hex payloads are kept unencrypted until the moment of writing so
         # that a retry after reconnecting re-encrypts against the (possibly
         # new) gateway address.
         try:
-            await self._write_once(payloads)
+            await self._write_once(payloads, priority)
             return True
         except (PlejdWriteError, BleakError, asyncio.TimeoutError) as e:
             _LOGGER.warning(
@@ -342,31 +367,32 @@ class PlejdMesh:
 
         try:
             await self.connect()
-            await self._write_once(payloads)
+            await self._write_once(payloads, priority)
             return True
         except (PlejdWriteError, BleakError, asyncio.TimeoutError) as e:
             raise PlejdWriteError(
                 f"Failed to write to plejd mesh after retry: {e}"
             ) from e
 
-    async def _write_once(self, payloads):
-        if not self.connected:
-            raise PlejdWriteError("Not connected to plejd mesh")
-
-        encrypted = [
-            encrypt_decrypt(
-                self._crypto_key,
-                self._gateway_node.BLEaddress,
-                binascii.a2b_hex(payload.replace(" ", "")),
-            )
-            for payload in payloads
-        ]
-        async with self._ble_lock:
-            for payload in encrypted:
-                _LOGGER.debug("Writing to plejd mesh: %s", payload.hex())
-                await self._client.write_gatt_char(
-                    gatt.PLEJD_DATA, payload, response=True
+    async def _write_once(self, payloads, priority=Priority.COMMAND):
+        async with self._link.turn(priority):
+            # Checked when the turn comes: the link may have dropped during the wait.
+            if not self.connected:
+                raise PlejdWriteError("Not connected to plejd mesh")
+            for payload in payloads:
+                if callable(payload):
+                    payload = payload()
+                encrypted = encrypt_decrypt(
+                    self._crypto_key,
+                    self._gateway_node.BLEaddress,
+                    binascii.a2b_hex(payload.replace(" ", "")),
                 )
+                _LOGGER.debug("Writing to plejd mesh: %s", encrypted.hex())
+                started = time.monotonic()
+                await self._client.write_gatt_char(
+                    gatt.PLEJD_DATA, encrypted, response=True
+                )
+                self._write_timing.add(time.monotonic() - started)
 
     async def _ping(self, client):
         if client is None:
@@ -374,7 +400,9 @@ class PlejdMesh:
         try:
             ping = bytearray(os.urandom(1))
             _LOGGER.debug("Ping(%s)", int.from_bytes(ping, "little"))
+            started = time.monotonic()
             await client.write_gatt_char(gatt.PLEJD_PING, ping, response=True)
+            self._ping_timing.add(time.monotonic() - started)
             pong = await client.read_gatt_char(gatt.PLEJD_PING)
             _LOGGER.debug("Pong(%s)", int.from_bytes(pong, "little"))
             if (ping[0] + 1) & 0xFF == pong[0]:
