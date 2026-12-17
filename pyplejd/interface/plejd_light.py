@@ -14,6 +14,10 @@ _LOGGER = logging.getLogger(__name__)
 # Plejd allows roughly 5-20 writes/s, so ~150 ms keeps well within budget.
 RAMP_INTERVAL = 0.15
 
+# How long after a write the level written is known better than the level reported: a lamp
+# reports about a second after the last write to it, and not at all while more keep coming.
+REPORT_LAG = 2.0
+
 
 def ramp_level(start, target, duration, elapsed):
     """The dim level a linear fade should be at after ``elapsed`` seconds.
@@ -48,6 +52,9 @@ class PlejdLight(PlejdOutput):
 
         # Currently running software-transition task, if any.
         self._ramp_task: asyncio.Task | None = None
+
+    # The level last written to the lamp, and when.
+    _written: tuple[int, float] | None = None
 
     async def parse_lightlevel(self, level: LightLevel):
         state = self._state
@@ -92,10 +99,21 @@ class PlejdLight(PlejdOutput):
             listener(self._state)
 
     def _current_level(self) -> int:
-        """Best known current brightness (0 when the light is off)."""
+        """Best known current brightness (0 when the light is off).
+
+        A fade that replaces another, or follows a write closely, starts here: from the
+        level last reported the lamp would jump back to where it was before.
+        """
+        if self._written is not None:
+            level, at = self._written
+            if time.monotonic() - at < REPORT_LAG:
+                return level
         if not self._state.get("state"):
             return 0
         return int(self._state.get("dim") or 0)
+
+    def _wrote(self, level: int):
+        self._written = (int(level), time.monotonic())
 
     def _dim_command(self, dim: int) -> LastData:
         dim = int(dim)
@@ -153,23 +171,41 @@ class PlejdLight(PlejdOutput):
         (ramp_level), and writes only when it changed — slow writes skip
         levels rather than stretching the fade, so the ramp lands on
         ``target`` at ~``duration`` seconds regardless of per-write latency.
+        A step lets every waiting command go first (PlejdMesh.write_fade), and
+        takes its level when its turn comes.
         Never lets an exception escape the task: a write failure mid-fade is
         logged once (with device context) and stops the ramp, and cancellation
         propagates so the awaiting canceller can settle.
         """
-        last = None
+        written = None
+        sent = None
+
+        def elapsed():
+            return time.monotonic() - t0
+
+        def level_now():
+            return ramp_level(start, target, duration, elapsed())
+
+        def step():
+            nonlocal sent
+            sent = level_now()
+            # Now, not once it is written: a command that cancels the fade meanwhile
+            # cannot recall this step.
+            self._wrote(sent)
+            return self._dim_command(sent).hex
+
         try:
             while True:
                 await asyncio.sleep(RAMP_INTERVAL)
-                elapsed = time.monotonic() - t0
-                level = ramp_level(start, target, duration, elapsed)
-                if level != last:
-                    await self._mesh.write(self._dim_command(level).hex)
-                    last = level
-                if elapsed >= duration:
+                if level_now() != written:
+                    await self._mesh.write_fade(step)
+                    written = sent
+                # Both: rounding reaches the target before the deadline, and a step
+                # that went out just before the deadline is not the target yet.
+                if written == int(target) and elapsed() >= duration:
                     break
             if final_off:
-                await self._mesh.write(self._off_command().hex)
+                await self._mesh.write_fade(lambda: self._off_command().hex)
         except asyncio.CancelledError:
             raise
         except PlejdWriteError as err:
@@ -200,6 +236,7 @@ class PlejdLight(PlejdOutput):
             if first == start and target != start:
                 first += 1 if target > start else -1
             await self._mesh.write(self._dim_command(first).hex)
+            self._wrote(first)
             self._ramp_task = asyncio.ensure_future(
                 self._run_ramp(start, target, duration, t0)
             )
@@ -214,6 +251,10 @@ class PlejdLight(PlejdOutput):
             commands.append(self._colortemp_command(colortemp))
 
         await self._mesh.write(*(c.hex for c in commands))
+        if dim is not None:
+            self._wrote(dim)
+        else:
+            self._written = None  # at whatever level it remembers: it will report it
 
     async def turn_off(self, transition=None):
         if not self._mesh:
@@ -231,9 +272,11 @@ class PlejdLight(PlejdOutput):
             if first == start:
                 first -= 1
             await self._mesh.write(self._dim_command(first).hex)
+            self._wrote(first)
             self._ramp_task = asyncio.ensure_future(
                 self._run_ramp(start, 0, duration, t0, final_off=True)
             )
             return
 
         await self._mesh.write(self._off_command().hex)
+        self._wrote(0)

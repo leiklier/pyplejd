@@ -55,6 +55,9 @@ class _FakeMesh:
             if self.fail_at is not None and len(self.writes) >= self.fail_at:
                 raise PlejdWriteError("simulated write failure")
 
+    async def write_fade(self, step):
+        await self.write(step())
+
 
 def _make_light(fail_at=None, state=True, dim=0):
     light = PlejdLight.__new__(PlejdLight)
@@ -166,3 +169,80 @@ async def test_slow_writes_do_not_stretch_the_fade():
     assert dim_writes[-1].endswith("c8c8")  # 200 = 0xc8 duplicated
     # Far fewer writes than the naive 1.0/0.15 = 7 steps + latency stacking:
     assert len(dim_writes) <= 8
+
+
+async def test_a_fade_to_off_does_not_switch_off_before_its_time():
+    """Rounding puts a slow fade on its last level well before the deadline."""
+    import time
+
+    light = _make_light(state=True, dim=1)
+    t0 = time.monotonic()
+    await light.turn_off(transition=0.8)
+    await light._ramp_task
+    assert light._mesh.writes[-1] == "010110009700"
+    assert time.monotonic() - t0 >= 0.8
+
+
+async def test_a_step_that_waited_writes_where_the_fade_is_by_then():
+    import asyncio
+
+    class BusyMesh(_FakeMesh):
+        """Commands keep the link for half a second before the first step's turn."""
+
+        waited = False
+
+        async def write_fade(self, step):
+            if not self.waited:
+                self.waited = True
+                await asyncio.sleep(0.5)
+            await super().write_fade(step)
+
+    light = _make_light(dim=0)
+    light._mesh = BusyMesh()
+    await light.turn_on(200, None, transition=1.0)
+    await light._ramp_task
+    levels = [int(w[-2:], 16) for w in light._mesh.writes]
+    # Asked for at 0.15 s (level 30), sent at 0.65 s (level 130).
+    assert levels[1] > 120
+    assert levels[-1] == 200
+
+
+def _levels(light):
+    return [int(w[-2:], 16) for w in light._mesh.writes]
+
+
+async def test_a_fade_that_replaces_another_goes_on_from_where_the_lamp_is():
+    """The lamp has reported nothing since before the first fade: it is not back there."""
+    import asyncio
+
+    light = _make_light(state=False)
+    await light.turn_on(dim=200, transition=1.0)
+    await asyncio.sleep(0.7)
+    reached = _levels(light)[-1]
+    assert reached > 80
+    await light.turn_on(dim=250, transition=0.5)
+    await light._ramp_task
+    assert _levels(light) == sorted(_levels(light))
+    assert _levels(light)[-1] == 250
+
+
+async def test_a_lamp_just_lit_fades_off_from_there():
+    light = _make_light(state=False)
+    await light.turn_on(dim=100)
+    await light.turn_off(transition=0.5)
+    await light._ramp_task
+    levels = _levels(light)[:-1]
+    assert levels[0] == 100
+    assert 50 < levels[1] < 100
+
+
+async def test_a_lamp_that_has_reported_since_is_where_it_says(monkeypatch):
+    from pyplejd.interface import plejd_light
+
+    light = _make_light(state=False)
+    await light.turn_on(dim=100)
+    assert light._current_level() == 100
+    light._state.update(state=True, dim=40)  # turned down at the wall
+    assert light._current_level() == 100
+    monkeypatch.setattr(plejd_light, "REPORT_LAG", 0.0)
+    assert light._current_level() == 40
